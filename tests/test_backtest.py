@@ -1,6 +1,13 @@
 from datetime import date, timedelta
 
-from strategy_lab.backtest import PriceBar, build_signals, run_backtest, simulate_long_only
+from strategy_lab.backtest import (
+    PriceBar,
+    build_signals,
+    make_volatility_conditional_cost,
+    run_backtest,
+    simulate_long_only,
+    volatility_conditional_cost_bps,
+)
 from strategy_lab.models import StrategySpec
 from strategy_lab.strategy_ideas import seed_strategy_specs
 
@@ -483,3 +490,73 @@ def test_run_backtest_sector_momentum_leadership_returns_all_metrics() -> None:
     )
     metrics = run_backtest(strategy, _trending_bars())
     assert set(metrics) == EXPECTED_METRIC_KEYS
+
+
+# ── volatility-conditional cost model ──────────────────────────────────────────
+
+def test_volatility_conditional_cost_returns_base_bps_on_calm_data() -> None:
+    # Flat/low-volatility closes: realized vol sits far below the 1% reference,
+    # so cost should sit at the base rate, not climb toward the cap.
+    closes = [100.0 + 0.01 * day for day in range(60)]
+    cost = volatility_conditional_cost_bps(closes, 50, base_bps=2.0, cap_bps=30.0)
+    assert cost == 2.0
+
+
+def test_volatility_conditional_cost_rises_with_realized_volatility() -> None:
+    import math
+
+    calm = [100.0 + 0.01 * day for day in range(60)]
+    volatile = [100.0 + 8.0 * math.sin(day * 0.9) for day in range(60)]
+    calm_cost = volatility_conditional_cost_bps(calm, 50, base_bps=2.0, cap_bps=30.0)
+    volatile_cost = volatility_conditional_cost_bps(volatile, 50, base_bps=2.0, cap_bps=30.0)
+    assert volatile_cost > calm_cost
+    assert volatile_cost <= 30.0  # never exceeds the configured cap
+
+
+def test_volatility_conditional_cost_uses_only_trailing_history() -> None:
+    # A volatility spike that happens AFTER `index` must not affect the cost
+    # charged at `index` — otherwise the cost model would be look-ahead biased.
+    calm_then_spike = [100.0 + 0.01 * day for day in range(50)] + [
+        100.5 + 20.0 * ((-1) ** day) for day in range(10)
+    ]
+    cost_before_spike = volatility_conditional_cost_bps(calm_then_spike, 45, base_bps=2.0)
+    assert cost_before_spike == 2.0  # only saw the calm run leading up to bar 45
+
+
+def test_volatility_conditional_cost_falls_back_to_base_with_little_history() -> None:
+    closes = [100.0, 101.0, 99.0]
+    assert volatility_conditional_cost_bps(closes, 1, base_bps=2.0) == 2.0
+
+
+def test_make_volatility_conditional_cost_binds_kwargs_into_a_callable() -> None:
+    cost_fn = make_volatility_conditional_cost(base_bps=3.0, cap_bps=15.0)
+    closes = [100.0 + 0.01 * day for day in range(60)]
+    assert cost_fn(closes, 50) == 3.0
+
+
+def test_simulate_long_only_accepts_flat_and_callable_cost_bps_equivalently() -> None:
+    # A callable that always returns the same bps must behave identically to
+    # passing that bps as a flat float — the refactor from a single flat `cost`
+    # to per-event cost_at() resolution must not change flat-cost behaviour.
+    closes = [100.0, 105.0, 103.0, 108.0, 110.0, 107.0]
+    signals = [False, True, True, False, True, True]
+    flat_curve, _, flat_trades = simulate_long_only(closes, signals, cost_bps=10.0)
+    callable_curve, _, callable_trades = simulate_long_only(
+        closes, signals, cost_bps=lambda _closes, _index: 10.0
+    )
+    assert flat_curve == callable_curve
+    assert flat_trades == callable_trades
+
+
+def test_simulate_long_only_volatility_conditional_cost_reduces_returns_more_in_stress() -> None:
+    import math
+
+    volatile_closes = [100.0 + 6.0 * math.sin(day * 0.8) for day in range(60)]
+    signals = [day % 4 < 2 for day in range(60)]  # frequent round trips
+    flat_curve, _, _ = simulate_long_only(volatile_closes, signals, cost_bps=2.0)
+    vol_cost = make_volatility_conditional_cost(base_bps=2.0, cap_bps=30.0)
+    scaled_curve, _, _ = simulate_long_only(volatile_closes, signals, cost_bps=vol_cost)
+    # On a volatile series the vol-conditional schedule charges more than the
+    # flat 2bp base once realized vol exceeds the 1% reference, so it should
+    # leave strictly less terminal equity than assuming a constant 2bp.
+    assert scaled_curve[-1] < flat_curve[-1]

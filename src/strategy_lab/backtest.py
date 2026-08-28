@@ -4,8 +4,13 @@ from dataclasses import dataclass
 from datetime import date as _date
 from math import sqrt
 from statistics import mean, pstdev
+from typing import Callable
 
 from strategy_lab.models import StrategySpec
+
+# A cost model is either a flat bps constant, or a callable(closes, index) -> bps
+# for a volatility-conditional schedule (see volatility_conditional_cost_bps).
+CostModel = float | Callable[[list[float], int], float]
 
 
 @dataclass(frozen=True)
@@ -26,13 +31,79 @@ class PriceBar:
 # Per-side transaction cost assumption in basis points (5 bps = 0.05%). Applied
 # on both entry and exit. Liquid large-cap ETFs trade tighter than this, so it is
 # a deliberately conservative haircut to avoid rewarding cost-blind churn.
+#
+# This is a flat constant, which is the wrong shape: retail-size round trips in
+# major ETFs really do cost single-digit bps most days, but a mean-reversion
+# entry fires disproportionately on the volatile days when spreads widen well
+# beyond that. volatility_conditional_cost_bps below is the alternative for
+# strategies whose entries cluster on high-volatility bars — pass it (or a
+# make_volatility_conditional_cost(...) instance) as cost_bps to scale cost
+# with realized volatility instead of assuming a constant.
 COST_BPS = 5.0
+
+# Defaults for the volatility-conditional cost schedule: ~2bp base round trip
+# for a liquid large-cap ETF at retail order size (spread + SEC fee), rising on
+# volatile days, capped at a stress-day tail. See docs/methodology for the
+# retail-size cost estimates these are calibrated against.
+DEFAULT_COST_BASE_BPS = 2.0
+DEFAULT_COST_LOOKBACK = 20
+DEFAULT_COST_REFERENCE_DAILY_VOL_PCT = 1.0
+DEFAULT_COST_VOL_MULTIPLIER = 6.0
+DEFAULT_COST_CAP_BPS = 30.0
+
+
+def volatility_conditional_cost_bps(
+    closes: list[float],
+    index: int,
+    base_bps: float = DEFAULT_COST_BASE_BPS,
+    lookback: int = DEFAULT_COST_LOOKBACK,
+    reference_daily_vol_pct: float = DEFAULT_COST_REFERENCE_DAILY_VOL_PCT,
+    vol_multiplier: float = DEFAULT_COST_VOL_MULTIPLIER,
+    cap_bps: float = DEFAULT_COST_CAP_BPS,
+) -> float:
+    """
+    Trading cost scaled by trailing realized volatility, in basis points.
+
+    On a normal day, retail-size trades in liquid large-cap ETFs cost roughly
+    `base_bps` (spread plus fees). Mean-reversion entries fire disproportionately
+    on volatile days, when spreads widen and a flat cost assumption understates
+    the real drag. Cost rises linearly with how far trailing realized volatility
+    sits above `reference_daily_vol_pct`, capped at `cap_bps` for stress days.
+
+    Uses only returns from bars strictly before `index` (a `lookback`-bar
+    trailing window ending at index-1) — no look-ahead. Falls back to `base_bps`
+    when there is not yet enough history to estimate volatility.
+    """
+    start = max(1, index - lookback)
+    if index - start < 5:
+        return base_bps
+    window = closes[start:index]
+    returns = [window[i] / window[i - 1] - 1.0 for i in range(1, len(window))]
+    if len(returns) < 2:
+        return base_bps
+    realized_daily_vol_pct = pstdev(returns) * 100.0
+    if realized_daily_vol_pct <= reference_daily_vol_pct:
+        return base_bps
+    excess = realized_daily_vol_pct / reference_daily_vol_pct - 1.0
+    scaled = base_bps * (1.0 + vol_multiplier * excess)
+    return min(scaled, cap_bps)
+
+
+def make_volatility_conditional_cost(
+    **kwargs: float,
+) -> Callable[[list[float], int], float]:
+    """Bind volatility_conditional_cost_bps's tuning knobs into a cost_bps callable."""
+
+    def _cost(closes: list[float], index: int) -> float:
+        return volatility_conditional_cost_bps(closes, index, **kwargs)
+
+    return _cost
 
 
 def run_backtest(
     strategy: StrategySpec,
     bars: list[PriceBar],
-    cost_bps: float = COST_BPS,
+    cost_bps: CostModel = COST_BPS,
 ) -> dict[str, float]:
     if not bars:
         raise ValueError("Backtest needs at least one price bar.")
@@ -90,7 +161,7 @@ def assemble_metrics(
 def yearly_breakdown(
     strategy: StrategySpec,
     bars: list[PriceBar],
-    cost_bps: float = COST_BPS,
+    cost_bps: CostModel = COST_BPS,
 ) -> list[dict]:
     """
     Strategy vs buy-and-hold return per calendar year.
@@ -146,7 +217,7 @@ def yearly_breakdown(
 def backtest_trades(
     strategy: StrategySpec,
     bars: list[PriceBar],
-    cost_bps: float = COST_BPS,
+    cost_bps: CostModel = COST_BPS,
 ) -> list[float]:
     """Just the per-trade net returns — used by significance testing."""
     if not bars:
@@ -171,7 +242,7 @@ def run_backtest_window(
     strategy: StrategySpec,
     bars: list[PriceBar],
     start_index: int,
-    cost_bps: float = COST_BPS,
+    cost_bps: CostModel = COST_BPS,
 ) -> dict[str, float]:
     """
     Backtest only bars[start_index:], with indicators warmed on the FULL history.
@@ -556,7 +627,7 @@ def build_signals(strategy: StrategySpec, closes: list[float]) -> list[bool]:
 def simulate_long_only(
     closes: list[float],
     signals: list[bool],
-    cost_bps: float = 0.0,
+    cost_bps: CostModel = 0.0,
     stop_loss_pct: float = 0.0,
     lows: list[float | None] | None = None,
     opens: list[float | None] | None = None,
@@ -569,8 +640,12 @@ def simulate_long_only(
 
     - T+1 entry: a signal decided on bar t takes effect on bar t+1, so the bar
       that defines a signal is never also the bar it is acted on (no look-ahead).
-    - Transaction cost: cost_bps basis points are deducted on each entry and exit,
-      folded into both the equity curve and daily returns so every metric is net.
+    - Transaction cost: deducted on each entry and exit, folded into both the
+      equity curve and daily returns so every metric is net. cost_bps is either
+      a flat basis-point constant, or a callable(closes, index) -> bps for a
+      volatility-conditional schedule (see volatility_conditional_cost_bps) —
+      entry and exit cost are each resolved at their own bar, since a mean-
+      reversion entry and its later exit can land in very different vol regimes.
     - Stop loss: when stop_loss_pct > 0, a position is force-exited once price
       falls that far below its entry. The exit is booked at a realistic fill:
       the stop price itself, or the open when the bar gapped straight through it
@@ -583,7 +658,10 @@ def simulate_long_only(
       target could both fire on the same bar, the stop wins (conservative: we
       never assume the favourable intrabar path).
     """
-    cost = cost_bps / 10_000.0
+    def cost_at(index: int) -> float:
+        bps = cost_bps(closes, index) if callable(cost_bps) else cost_bps
+        return bps / 10_000.0
+
     # Shift signals forward one bar to enforce T+1 execution.
     effective = ([False] + signals[:-1]) if signals else []
     stop_fills: dict[int, float] = {}
@@ -621,6 +699,7 @@ def simulate_long_only(
     daily_returns: list[float] = []
     trades: list[float] = []
     entry_price: float | None = None
+    entry_cost: float = 0.0
 
     for index in range(1, len(closes)):
         was_in_position = effective[index - 1]
@@ -636,14 +715,18 @@ def simulate_long_only(
 
         if not was_in_position and is_in_position:
             entry_price = closes[index]
-            bar_return -= cost  # pay entry cost on the bar we enter
+            entry_cost = cost_at(index)
+            bar_return -= entry_cost  # pay entry cost on the bar we enter
 
         if was_in_position and not is_in_position and entry_price is not None:
+            exit_cost = cost_at(index)
             gross = exit_price / entry_price - 1.0
             # Trade list stays unsized (per-unit signal quality); the equity
-            # curve below reflects the sized performance.
-            trades.append((1.0 + gross) * (1.0 - cost) ** 2 - 1.0)  # round-trip net
-            bar_return -= cost  # pay exit cost on the bar we exit
+            # curve below reflects the sized performance. Entry and exit costs
+            # are resolved independently — a volatility-conditional schedule
+            # can charge different bps on the way in and the way out.
+            trades.append((1.0 + gross) * (1.0 - entry_cost) * (1.0 - exit_cost) - 1.0)
+            bar_return -= exit_cost  # pay exit cost on the bar we exit
             entry_price = None
 
         if size_fractions is not None:
@@ -655,7 +738,8 @@ def simulate_long_only(
 
     if effective and effective[-1] and entry_price is not None:
         gross = closes[-1] / entry_price - 1.0
-        trades.append((1.0 + gross) * (1.0 - cost) ** 2 - 1.0)
+        final_exit_cost = cost_at(len(closes) - 1)
+        trades.append((1.0 + gross) * (1.0 - entry_cost) * (1.0 - final_exit_cost) - 1.0)
 
     return equity_curve, daily_returns, trades
 
